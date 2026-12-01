@@ -59,6 +59,7 @@ version = "2.0.0"
 dependencies = [
  "image",
  "windows",
+ "windows-core",
  "windows-sys",
 ]
 

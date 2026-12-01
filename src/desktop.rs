@@ -1,7 +1,7 @@
 use crate::{
-    motion::{orbit, Action},
+    motion::{orbit, Action, Wall},
     recycle,
-    surface::Surface,
+    surface::{Frame, Output, Surface},
 };
 use std::{
     cell::RefCell,
@@ -32,7 +32,7 @@ const FRAME: usize = 1;
 const EYES: usize = 2;
 const CHECK_RELEASE: usize = 3;
 const CLASS: &str = "CyberSnail.Rust.Desktop";
-fn wide(s: &str) -> Vec<u16> {
+pub(super) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 pub fn notify(message: &str) {
@@ -84,10 +84,29 @@ fn update(manual: bool) {
         }
     }
 }
-fn area() -> [i32; 4] {
+fn primary_pressed() -> bool {
     unsafe {
-        let mut p = POINT { x: 0, y: 0 };
+        let key = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+            VK_RBUTTON
+        } else {
+            VK_LBUTTON
+        };
+        GetAsyncKeyState(key as i32) < 0
+    }
+}
+fn cursor() -> (i32, i32) {
+    let mut p = POINT { x: 0, y: 0 };
+    unsafe {
         GetCursorPos(&mut p);
+    }
+    (p.x, p.y)
+}
+fn area() -> [i32; 4] {
+    area_at(cursor())
+}
+fn area_at((x, y): (i32, i32)) -> [i32; 4] {
+    unsafe {
+        let p = POINT { x, y };
         let screen = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
         let mut info: MONITORINFO = zeroed();
         info.cbSize = size_of::<MONITORINFO>() as u32;
@@ -131,7 +150,24 @@ fn pick(hwnd: HWND) -> Vec<PathBuf> {
         }
     }
 }
+struct Pull {
+    eye: usize,
+    start: (i32, i32),
+}
+impl Pull {
+    fn offset(&self) -> (i32, i32) {
+        let (x, y) = cursor();
+        let (dx, dy) = ((x - self.start.0) as f32, (y - self.start.1) as f32);
+        let scale = (1200. / dx.hypot(dy)).min(1.);
+        ((dx * scale) as i32, (dy * scale) as i32)
+    }
+}
 struct Pet {
+    pull: Option<Pull>,
+    flight_from: (i32, i32),
+    wall: Wall,
+    greedy: bool,
+    jets: bool,
     hwnd: HWND,
     surface: Surface,
     action: Action,
@@ -150,17 +186,30 @@ struct Pet {
 }
 impl Pet {
     fn ready(&self) -> bool {
-        matches!(self.action, Action::Idle | Action::Blink) && self.pending.is_none()
+        matches!(self.action, Action::Idle | Action::Blink)
+            && self.pending.is_none()
+            && self.pull.is_none()
     }
     fn paint(&mut self, t: f32) {
         self.surface.draw(
-            self.hwnd,
-            self.position,
-            self.action,
-            t,
-            self.mirror,
-            &self.trail,
-            self.hover,
+            Output::Desktop(self.hwnd),
+            Frame {
+                pos: self.position,
+                action: self.action,
+                t,
+                mirror: self.mirror,
+                trail: &self.trail,
+                hover: self.hover,
+                pull: self.pull.as_ref().and_then(|p| {
+                    let (dx, dy) = p.offset();
+                    (dx.abs().max(dy.abs()) >= 4).then_some((p.eye, dx, dy))
+                }),
+                wall: self.wall,
+                drag_halo: self.ready() && self.drag.is_none() && primary_pressed(),
+                cursor: cursor(),
+                greedy: self.greedy,
+                jets: self.jets,
+            },
         );
     }
     fn start(&mut self, action: Action) {
@@ -169,6 +218,9 @@ impl Pet {
             let style = GetWindowLongW(self.hwnd, GWL_EXSTYLE);
             if matches!(action, Action::Enter | Action::Leave) {
                 SetWindowLongW(self.hwnd, GWL_EXSTYLE, style | WS_EX_TRANSPARENT as i32);
+            }
+            if action != Action::Blink {
+                self.greedy = false;
             }
             self.action = action;
             self.start = Instant::now();
@@ -196,12 +248,38 @@ impl Pet {
             self.position = self.anchor;
             self.paint(0.0);
             if self.visible {
+                SetTimer(self.hwnd, FRAME, 50, None);
                 SetTimer(self.hwnd, EYES, 5200, None);
             }
         }
     }
+    fn end_drag(&mut self, released: bool) {
+        if let Some(pull) = self.pull.take() {
+            let offset = pull.offset();
+            if released && offset.0.abs().max(offset.1.abs()) >= 4 {
+                self.flight_from = self.position;
+                let size = (self.surface.pet_width, self.surface.pet_height);
+                let bounds = area_at((self.position.0 + size.0 / 2, self.position.1 + size.1 / 2));
+                (self.anchor, self.wall) =
+                    crate::motion::impact(self.position, offset, bounds, size);
+                self.start(Action::Fly);
+            } else {
+                self.rest();
+            }
+        }
+        self.drag = None;
+        unsafe {
+            if GetCapture() == self.hwnd {
+                ReleaseCapture();
+            }
+        }
+    }
     fn tick(&mut self) {
+        if !self.visible {
+            return;
+        }
         if self.action == Action::Idle {
+            self.paint(0.0);
             return;
         }
         let t = (self.start.elapsed().as_secs_f32() / self.action.seconds()).min(1.0);
@@ -230,11 +308,21 @@ impl Pet {
                 next.1 + self.surface.pet_height * 4 / 5,
             ));
         }
+        if self.action == Action::Fly {
+            let fly =
+                |a: i32, b: i32| a + ((b - a) as f32 * (1. - (1. - t).powi(2))).round() as i32;
+            self.position = (
+                fly(self.flight_from.0, self.anchor.0),
+                fly(self.flight_from.1, self.anchor.1),
+            );
+        }
         if t < 1.0 {
             self.paint(t);
             return;
         }
         match self.action {
+            Action::Fly => self.start(Action::Squash),
+            Action::Squash => self.start(Action::Angry),
             Action::Leave => {
                 self.visible = false;
                 unsafe {
@@ -325,6 +413,9 @@ fn with_pet(f: impl FnOnce(&mut Pet)) {
         }
     });
 }
+pub(super) fn wear(jets: bool) {
+    with_pet(|p| p.jets = jets);
+}
 fn put(dst: &mut [u16], s: &str) {
     let max = dst.len() - 1;
     for (out, c) in dst.iter_mut().take(max).zip(s.encode_utf16()) {
@@ -368,6 +459,7 @@ unsafe fn menu(hwnd: HWND) {
         (2, "选择文件送入回收站…"),
         (3, "打开回收站"),
         (4, "上次回收详情"),
+        (7, "衣柜…"),
         (5, "检查更新"),
         (6, "退出小蜗"),
     ] {
@@ -400,6 +492,13 @@ unsafe fn menu(hwnd: HWND) {
         }
         3 => open_bin(),
         4 => notify(&details),
+        7 => {
+            let mut current = false;
+            with_pet(|p| current = p.jets);
+            if let Err(e) = crate::wardrobe::open(hwnd, current) {
+                notify(&e);
+            }
+        }
         5 => update(true),
         6 => {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -407,11 +506,59 @@ unsafe fn menu(hwnd: HWND) {
         _ => {}
     }
 }
+pub(super) unsafe fn drop_paths(drop: HDROP) -> Vec<PathBuf> {
+    let count = DragQueryFileW(drop, u32::MAX, ptr::null_mut(), 0);
+    let mut paths = Vec::new();
+    for i in 0..count {
+        let len = DragQueryFileW(drop, i, ptr::null_mut(), 0);
+        let mut name = vec![0u16; len as usize + 1];
+        DragQueryFileW(drop, i, name.as_mut_ptr(), len + 1);
+        paths.push(OsString::from_wide(&name[..len as usize]).into());
+    }
+    paths
+}
+
+pub(super) fn drag_over(point: Option<(i32, i32)>) -> bool {
+    let mut accept = false;
+    with_pet(|p| {
+        p.greedy = false;
+        if let Some((x, y)) = point.filter(|_| p.ready() && p.visible && p.drag.is_none()) {
+            let (x, y) = (
+                x - p.position.0 + p.surface.pad,
+                y - p.position.1 + p.surface.pad,
+            );
+            p.greedy = p.surface.near_shell(x, y);
+            accept = p.surface.shell(x, y);
+        }
+    });
+    accept
+}
+pub(super) fn drop_feed(point: (i32, i32), paths: Vec<PathBuf>) -> bool {
+    let mut accepted = false;
+    with_pet(|p| {
+        let (x, y) = (
+            point.0 - p.position.0 + p.surface.pad,
+            point.1 - p.position.1 + p.surface.pad,
+        );
+        if !paths.is_empty() && p.ready() && p.visible && p.drag.is_none() && p.surface.shell(x, y)
+        {
+            p.feed(paths);
+            accepted = true;
+        }
+    });
+    accepted
+}
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let (x, y) = (l as i16 as i32, (l >> 16) as i16 as i32);
     match msg {
         WM_TIMER if w == CHECK_RELEASE => update(false),
-        WM_TIMER if w == FRAME => with_pet(|p| p.tick()),
+        WM_TIMER if w == FRAME => with_pet(|p| {
+            // A no-activate window may miss button-up outside the visible pixels.
+            if (p.pull.is_some() || p.drag.is_some()) && !primary_pressed() {
+                p.end_drag(true);
+            }
+            p.tick();
+        }),
         WM_TIMER if w == EYES => with_pet(|p| {
             if p.visible && p.ready() && p.drag.is_none() {
                 p.start(Action::Blink);
@@ -439,7 +586,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             if p.ready() && !p.surface.shell(x, y) {
                 let mut pt = POINT { x: 0, y: 0 };
                 GetCursorPos(&mut pt);
-                p.drag = Some((pt.x, pt.y, p.anchor.0, p.anchor.1));
+                if let Some(eye) = p.surface.hit_eye(x, y) {
+                    p.rest();
+                    p.pull = Some(Pull {
+                        eye,
+                        start: (pt.x, pt.y),
+                    });
+                } else {
+                    p.drag = Some((pt.x, pt.y, p.anchor.0, p.anchor.1));
+                }
                 SetCapture(hwnd);
             }
         }),
@@ -478,11 +633,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 p.paint(0.0);
             }
         }),
-        WM_LBUTTONUP | WM_CAPTURECHANGED => with_pet(|p| {
-            p.drag = None;
-            if msg == WM_LBUTTONUP && GetCapture() == hwnd {
-                ReleaseCapture();
-            }
+        WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE => with_pet(|p| {
+            p.end_drag(msg == WM_LBUTTONUP);
         }),
         WM_DROPFILES => {
             let drop = w as HDROP;
@@ -492,15 +644,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 if !p.ready() || !p.surface.shell(pt.x, pt.y) {
                     return;
                 }
-                let count = DragQueryFileW(drop, u32::MAX, ptr::null_mut(), 0);
-                let mut paths = Vec::new();
-                for i in 0..count {
-                    let len = DragQueryFileW(drop, i, ptr::null_mut(), 0);
-                    let mut name = vec![0u16; len as usize + 1];
-                    DragQueryFileW(drop, i, name.as_mut_ptr(), len + 1);
-                    paths.push(OsString::from_wide(&name[..len as usize]).into());
-                }
-                p.feed(paths);
+                p.feed(drop_paths(drop));
             });
             DragFinish(drop);
         }
@@ -512,6 +656,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             }
         }
         WM_DESTROY => {
+            crate::file_drop::revoke(hwnd);
             Shell_NotifyIconW(NIM_DELETE, &tray(hwnd));
             UnregisterHotKey(hwnd, 1);
             PostQuitMessage(0);
@@ -519,6 +664,37 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         _ => return DefWindowProcW(hwnd, msg, w, l),
     }
     0
+}
+fn initialize_pet(hwnd: HWND) -> Result<(), String> {
+    let bounds = area();
+    let width = ((bounds[3] - bounds[1]) * 19 / 100).clamp(132, 220);
+    let surface = Surface::new(width)?;
+    let anchor = (bounds[2] - width - 36, bounds[3] - surface.pet_height - 32);
+    PET.with(|cell| {
+        *cell.borrow_mut() = Some(Pet {
+            hwnd,
+            surface,
+            action: Action::Idle,
+            start: Instant::now(),
+            anchor,
+            position: anchor,
+            bounds,
+            visible: false,
+            hover: false,
+            mirror: false,
+            drag: None,
+            pull: None,
+            flight_from: anchor,
+            wall: Wall::Left,
+            greedy: false,
+            jets: crate::wardrobe::load(),
+            trail: Vec::with_capacity(12),
+            pending: None,
+            result: None,
+            details: String::new(),
+        })
+    });
+    Ok(())
 }
 pub fn run() -> Result<(), String> {
     unsafe {
@@ -568,29 +744,8 @@ pub fn run() -> Result<(), String> {
         if hwnd == 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
-        let bounds = area();
-        let width = ((bounds[3] - bounds[1]) * 19 / 100).clamp(132, 220);
-        let surface = Surface::new(width)?;
-        let anchor = (bounds[2] - width - 36, bounds[3] - surface.pet_height - 32);
-        PET.with(|cell| {
-            *cell.borrow_mut() = Some(Pet {
-                hwnd,
-                surface,
-                action: Action::Idle,
-                start: Instant::now(),
-                anchor,
-                position: anchor,
-                bounds,
-                visible: false,
-                hover: false,
-                mirror: false,
-                drag: None,
-                trail: Vec::with_capacity(12),
-                pending: None,
-                result: None,
-                details: String::new(),
-            })
-        });
+        initialize_pet(hwnd)?;
+        crate::file_drop::register(hwnd)?;
         let icon_path = std::env::current_exe()
             .unwrap_or_default()
             .with_file_name("Pet.ico");
@@ -618,15 +773,19 @@ pub fn run() -> Result<(), String> {
                 0x53,
             );
         }
-        DragAcceptFiles(hwnd, 1);
+
         with_pet(|p| p.start(Action::Enter));
         SetTimer(hwnd, CHECK_RELEASE, 24 * 60 * 60 * 1000, None);
         update(false);
         let mut message: MSG = zeroed();
         while GetMessageW(&mut message, 0, 0, 0) > 0 {
+            if crate::wardrobe::handle_key(&message) {
+                continue;
+            }
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+        windows::Win32::System::Ole::OleUninitialize();
         PET.with(|c| c.borrow_mut().take());
         if icon != 0 {
             DestroyIcon(icon);
@@ -635,3 +794,7 @@ pub fn run() -> Result<(), String> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "desktop_tests.rs"]
+mod tests;
