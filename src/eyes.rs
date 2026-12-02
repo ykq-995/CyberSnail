@@ -145,6 +145,19 @@ impl Eyes {
 pub const TIPS: [(f32, f32); 2] = [(64., 61.), (118., 108.)];
 pub const ROOTS: [(f32, f32); 2] = [(26., 193.), (55., 183.)];
 
+pub fn eye_head(i: usize, x: f32, y: f32) -> bool {
+    let (cx, cy) = TIPS[i];
+    let (rx, ry) = [(46., 44.), (37., 35.)][i];
+    ((x - cx) / rx).powi(2) + ((y - cy) / ry).powi(2) <= 1.
+}
+
+pub fn eye_art(x: f32, y: f32) -> bool {
+    eye_head(0, x, y)
+        || eye_head(1, x, y)
+        || ((92. ..135.).contains(&x) && y < 49.)
+        || ((141. ..176.).contains(&x) && (68. ..105.).contains(&y))
+}
+
 /// Partition the two painted stalks above their attachment to the head.
 pub fn stalk(x: f32, y: f32) -> Option<usize> {
     if y < 0. || x < 0. {

@@ -1,5 +1,6 @@
 use crate::{
-    motion::{orbit, Action, Wall},
+    face::Face,
+    motion::{orbit, Action, Launch},
     recycle,
     surface::{Frame, Output, Surface},
 };
@@ -164,8 +165,7 @@ impl Pull {
 }
 struct Pet {
     pull: Option<Pull>,
-    flight_from: (i32, i32),
-    wall: Wall,
+    launch: Option<Launch>,
     greedy: bool,
     jets: bool,
     hwnd: HWND,
@@ -191,20 +191,25 @@ impl Pet {
             && self.pull.is_none()
     }
     fn paint(&mut self, t: f32) {
+        let pull = self.pull.as_ref().and_then(|p| {
+            let (dx, dy) = p.offset();
+            (dx.abs().max(dy.abs()) >= 4).then_some((p.eye, dx, dy))
+        });
         self.surface.draw(
             Output::Desktop(self.hwnd),
             Frame {
                 pos: self.position,
                 action: self.action,
+                face: Face::during(self.action, pull.is_some()),
                 t,
                 mirror: self.mirror,
                 trail: &self.trail,
                 hover: self.hover,
-                pull: self.pull.as_ref().and_then(|p| {
-                    let (dx, dy) = p.offset();
-                    (dx.abs().max(dy.abs()) >= 4).then_some((p.eye, dx, dy))
-                }),
-                wall: self.wall,
+                pull,
+                squash: self
+                    .launch
+                    .filter(|_| self.action == Action::Squash)
+                    .map(|launch| launch.settle(t).1),
                 drag_halo: self.ready() && self.drag.is_none() && primary_pressed(),
                 cursor: cursor(),
                 greedy: self.greedy,
@@ -231,7 +236,12 @@ impl Pet {
                 ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             }
             self.paint(0.0);
-            SetTimer(self.hwnd, FRAME, 33, None);
+            let interval = if matches!(action, Action::Fly | Action::Squash) {
+                16
+            } else {
+                33
+            };
+            SetTimer(self.hwnd, FRAME, interval, None);
         }
     }
     fn rest(&mut self) {
@@ -243,6 +253,7 @@ impl Pet {
                 GetWindowLongW(self.hwnd, GWL_EXSTYLE) & !(WS_EX_TRANSPARENT as i32),
             );
             self.action = Action::Idle;
+            self.launch = None;
             self.mirror = false;
             self.trail.clear();
             self.position = self.anchor;
@@ -257,11 +268,12 @@ impl Pet {
         if let Some(pull) = self.pull.take() {
             let offset = pull.offset();
             if released && offset.0.abs().max(offset.1.abs()) >= 4 {
-                self.flight_from = self.position;
                 let size = (self.surface.pet_width, self.surface.pet_height);
                 let bounds = area_at((self.position.0 + size.0 / 2, self.position.1 + size.1 / 2));
-                (self.anchor, self.wall) =
-                    crate::motion::impact(self.position, offset, bounds, size);
+                let launch = Launch::new(self.position, offset, bounds, size);
+                self.position = launch.fly(0.);
+                self.anchor = launch.rest();
+                self.launch = Some(launch);
                 self.start(Action::Fly);
             } else {
                 self.rest();
@@ -282,7 +294,10 @@ impl Pet {
             self.paint(0.0);
             return;
         }
-        let t = (self.start.elapsed().as_secs_f32() / self.action.seconds()).min(1.0);
+        let seconds = self
+            .launch
+            .map_or(self.action.seconds(), |launch| launch.duration(self.action));
+        let t = (self.start.elapsed().as_secs_f32() / seconds).min(1.0);
         if matches!(self.action, Action::Enter | Action::Leave) {
             let next = orbit(
                 t,
@@ -308,13 +323,12 @@ impl Pet {
                 next.1 + self.surface.pet_height * 4 / 5,
             ));
         }
-        if self.action == Action::Fly {
-            let fly =
-                |a: i32, b: i32| a + ((b - a) as f32 * (1. - (1. - t).powi(2))).round() as i32;
-            self.position = (
-                fly(self.flight_from.0, self.anchor.0),
-                fly(self.flight_from.1, self.anchor.1),
-            );
+        if let Some(launch) = self.launch {
+            match self.action {
+                Action::Fly => self.position = launch.fly(t),
+                Action::Squash => self.position = launch.settle(t).0,
+                _ => {}
+            }
         }
         if t < 1.0 {
             self.paint(t);
@@ -684,8 +698,7 @@ fn initialize_pet(hwnd: HWND) -> Result<(), String> {
             mirror: false,
             drag: None,
             pull: None,
-            flight_from: anchor,
-            wall: Wall::Left,
+            launch: None,
             greedy: false,
             jets: crate::wardrobe::load(),
             trail: Vec::with_capacity(12),

@@ -59,7 +59,8 @@ fn layered_window_gestures_and_file_hover() {
         });
         SendMessageW(hwnd, WM_LBUTTONUP, 0, eye);
         with_pet(|p| {
-            assert!(p.action == Action::Fly && p.wall == Wall::Left);
+            assert!(p.action == Action::Fly);
+            assert_eq!(p.launch.unwrap().settle(0.).1 .0, crate::motion::Wall::Left);
             for next in [Action::Squash, Action::Angry, Action::Idle] {
                 if p.action == Action::Angry {
                     p.start = Instant::now() - Duration::from_millis(1500);
@@ -111,6 +112,16 @@ fn layered_window_gestures_and_file_hover() {
         target.Drop(&data, keys, near, &mut effect).unwrap();
         assert_eq!(effect, DROPEFFECT_NONE);
         with_pet(|p| assert!(!p.greedy && p.pending.is_none()));
+        with_pet(|p| {
+            p.start(Action::Swallow);
+            p.result = Some(1);
+            p.finish_feed();
+            assert!(p.action == Action::Burst);
+            p.start(Action::Swallow);
+            p.result = Some(0);
+            p.finish_feed();
+            assert!(p.action == Action::Idle);
+        });
         drop(target);
         drop(data);
         drop(item);
